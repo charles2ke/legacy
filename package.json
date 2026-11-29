@@ -23,17 +23,17 @@
   },
   "license": "MIT",
   "dependencies": {
-    "argon2": "0.45.1",
+    "argon2": "0.45.2",
     "csrf-sync": "4.2.1",
-    "express": "5.2.1",
-    "express-rate-limit": "8.7.0",
+    "express": "5.3.0",
+    "express-rate-limit": "8.7.5",
     "express-session": "1.19.0",
     "helmet": "8.3.0",
-    "nodemailer": "10.5.0",
+    "nodemailer": "10.6.1",
     "sqlite3": "6.0.1"
   },
   "devDependencies": {
-    "playwright": "1.63.0",
-    "supertest": "7.2.2"
+    "playwright": "1.65.1",
+    "supertest": "7.3.2"
   }
 }
