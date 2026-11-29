@@ -40,7 +40,8 @@ next deployment, but earlier copies, forks and Git history may persist.
 - durable encrypted database backups
 - a random `SESSION_SECRET` of at least 32 characters
 - `APP_BASE_URL` using the real HTTPS origin
-- SMTP credentials if password recovery email is expected to work
+- SMTP credentials if reset links and moderation decision emails are expected
+  to work
 - an optional real `PUBLIC_REMOVAL_URL`
 
 Install reproducibly and initialize the schema:
@@ -63,10 +64,16 @@ before upgrades.
 
 ## Email
 
-Configure every required SMTP field in `.env.example`. A successful local test
-with `DEV_RECOVERY_LOG` does not verify SMTP delivery. Test the selected
-provider, sender authorization, bounce behavior and abuse controls before
-claiming recovery email works.
+Configure every required SMTP field in `.env.example`. The application then
+emails password reset links and, after each moderation decision, a notice to
+the profile's owner. Email is sent after the reply, and a send that has not
+finished after 30 seconds is abandoned and logged. On `SIGTERM` or `SIGINT`
+the server waits for sends in progress before closing the database, so allow
+at least 30 seconds before forcing it to stop, or an email may be lost.
+
+A successful local test with `DEV_RECOVERY_LOG` does not verify SMTP delivery.
+Test the selected provider, sender authorization, bounce behavior and abuse
+controls before claiming recovery or decision email works.
 
 ## CI and external blockers
 

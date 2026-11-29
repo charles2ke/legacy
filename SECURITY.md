@@ -11,6 +11,15 @@ fabricate one. GitHub private vulnerability reporting may be used if enabled.
 
 - Argon2id password hashes and generic login/recovery failures.
 - Expiring, single-use, SHA-256-hashed reset tokens.
+- A recovery request is answered before the account is looked up, so the reply
+  never waits for the lookup, the token or the mail server. This does not make
+  account existence secret: sign-up reports an address already in use, login
+  takes longer for an existing account, and the lookup done after a reply can
+  briefly delay other requests.
+- A reset token is stored in the same transaction that finds the account, so
+  it is never issued to a new account that SQLite gave a deleted account's ID.
+- Every email send is abandoned after 30 seconds. Decision emails never contain
+  moderation feedback or the moderator's identity.
 - Server-side SQLite sessions with HTTP-only, SameSite=Lax cookies and Secure
   cookies in production.
 - Synchronizer-token CSRF protection on state-changing API requests.

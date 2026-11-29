@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import net from 'node:net';
 import test from 'node:test';
 
 import argon2 from 'argon2';
@@ -7,6 +8,7 @@ import supertest from 'supertest';
 import { createApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { openDatabase } from '../src/database.js';
+import { createMailer } from '../src/mailer.js';
 
 const password = 'a long test password';
 const baseProfile = (slug = 'river-song', name = 'River Song') => ({
@@ -19,8 +21,15 @@ const baseProfile = (slug = 'river-song', name = 'River Song') => ({
 
 async function fixture(t, { recoveryConfigured = false, apiLimit = 10_000 } = {}) {
   const database = await openDatabase(':memory:');
-  t.after(() => database.close());
+  let app;
+  // Email is sent after the response, so let it finish before the database closes.
+  t.after(async () => {
+    await app?.locals.drainBackgroundWork();
+    await database.close();
+  });
   const sent = [];
+  const notified = [];
+  const errors = [];
   const config = loadConfig({
     NODE_ENV: 'test',
     APP_BASE_URL: 'http://localhost:3000',
@@ -31,16 +40,20 @@ async function fixture(t, { recoveryConfigured = false, apiLimit = 10_000 } = {}
     async sendPasswordReset(email, token) {
       sent.push({ email, token });
     },
+    async sendProfileDecision(email, notice) {
+      notified.push({ email, ...notice });
+    },
   };
-  const app = await createApp({
+  app = await createApp({
     config,
     database,
     mailer,
-    logger: { error() {}, info() {} },
+    logger: { error: (...details) => errors.push(details), info() {} },
     authLimit: 1000,
     apiLimit,
   });
-  return { app, database, sent };
+  const settle = () => app.locals.drainBackgroundWork();
+  return { app, database, mailer, sent, notified, errors, settle };
 }
 
 async function csrf(agent) {
@@ -86,6 +99,15 @@ function deferred() {
     resolve = resolvePromise;
   });
   return { promise, resolve };
+}
+
+// Fails with a message instead of hanging when a reply never arrives.
+function within(ms, promise, message) {
+  let timer;
+  const expired = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
 }
 
 test('production configuration fails closed without secure settings', () => {
@@ -355,6 +377,43 @@ test('a decision cannot approve different content that was given the reviewed id
   await supertest(app).get('/api/profiles/river-song').expect(404);
 });
 
+test('owners are emailed each decision without its feedback, and a failed email never undoes it', async (t) => {
+  const { app, database, mailer, notified, errors, settle } = await fixture(t);
+  const owner = supertest.agent(app);
+  const moderator = supertest.agent(app);
+  await signup(owner, 'owner@example.test').expect(201);
+  await createModerator(database);
+  await login(moderator, 'moderator@example.test').expect(200);
+  const created = await createProfile(owner).expect(201);
+  const decision = (body) => mutate(moderator, 'post', `/api/moderation/profiles/${created.body.id}/decision`, body);
+  const submitAndDecide = async (body) => {
+    await mutate(owner, 'post', `/api/me/profiles/${created.body.id}/submit`, { consent: true }).expect(200);
+    const { revisionId, contentHash } = (await moderator.get('/api/moderation/profiles').expect(200)).body.profiles[0];
+    return decision({ ...body, revisionId, contentHash }).expect(200);
+  };
+
+  await submitAndDecide({ decision: 'rejected', feedback: 'Please remove the private passage.' });
+  await submitAndDecide({ decision: 'approved', feedback: 'Thank you.' });
+  await decision({ decision: 'approved', revisionId: 1, contentHash: '0'.repeat(64) }).expect(409);
+  await settle();
+  const owned = { email: 'owner@example.test', name: 'River Song', slug: 'river-song' };
+  assert.deepEqual(notified, [
+    { ...owned, decision: 'rejected' },
+    { ...owned, decision: 'approved' },
+  ]);
+
+  mailer.sendProfileDecision = async () => {
+    throw new Error('mail server unavailable');
+  };
+  await mutate(owner, 'put', `/api/me/profiles/${created.body.id}`, {
+    profile: { ...baseProfile(), story: 'An edited story.' },
+  }).expect(200);
+  await submitAndDecide({ decision: 'approved' });
+  await settle();
+  assert.equal((await supertest(app).get('/api/profiles/river-song').expect(200)).body.story, 'An edited story.');
+  assert.deepEqual(errors.map(([message]) => message), ['Moderation decision email failed']);
+});
+
 test('the paginated audit log never reveals the address of an unsubmitted draft', async (t) => {
   const { app, database } = await fixture(t);
   const owner = supertest.agent(app);
@@ -397,13 +456,14 @@ test('the paginated audit log never reveals the address of an unsubmitted draft'
 });
 
 test('owners change their password and every other session is signed out', async (t) => {
-  const { app, database, sent } = await fixture(t, { recoveryConfigured: true });
+  const { app, database, sent, settle } = await fixture(t, { recoveryConfigured: true });
   const owner = supertest.agent(app);
   const otherDevice = supertest.agent(app);
   const newPassword = 'a brand new long password';
   await signup(owner, 'owner@example.test').expect(201);
   await login(otherDevice, 'owner@example.test').expect(200);
   await mutate(owner, 'post', '/api/auth/request-reset', { email: 'owner@example.test' }).expect(200);
+  await settle();
   const change = (body) => mutate(owner, 'post', '/api/me/password', body);
 
   const signedOut = supertest.agent(app);
@@ -439,10 +499,11 @@ test('owners change their password and every other session is signed out', async
 });
 
 test('a reset token invalidated during password hashing cannot change the password', async (t) => {
-  const { app, database, sent } = await fixture(t, { recoveryConfigured: true });
+  const { app, database, sent, settle } = await fixture(t, { recoveryConfigured: true });
   const owner = supertest.agent(app);
   await signup(owner, 'owner@example.test').expect(201);
   await mutate(owner, 'post', '/api/auth/request-reset', { email: 'owner@example.test' }).expect(200);
+  await settle();
 
   const originalGet = database.get.bind(database);
   const lookedUp = deferred();
@@ -832,11 +893,12 @@ test('recovery is generic, configurable, expiring and single use', async (t) => 
   }).expect(200);
   assert.equal(unavailable.body.recoveryConfigured, false);
 
-  const { app, database, sent } = await fixture(t, { recoveryConfigured: true });
+  const { app, database, sent, settle } = await fixture(t, { recoveryConfigured: true });
   const agent = supertest.agent(app);
   await signup(agent, 'owner@example.test').expect(201);
   const known = await mutate(agent, 'post', '/api/auth/request-reset', { email: 'owner@example.test' }).expect(200);
   const unknown = await mutate(agent, 'post', '/api/auth/request-reset', { email: 'unknown@example.test' }).expect(200);
+  await settle();
   assert.equal(known.body.message, unknown.body.message);
   assert.equal(sent.length, 1);
   await database.run(`UPDATE password_reset_tokens SET expires_at = '2000-01-01T00:00:00.000Z'`);
@@ -845,6 +907,7 @@ test('recovery is generic, configurable, expiring and single use', async (t) => 
     password: 'a replacement password',
   }).expect(400);
   await mutate(agent, 'post', '/api/auth/request-reset', { email: 'owner@example.test' }).expect(200);
+  await settle();
   assert.equal(sent.length, 2);
   await mutate(agent, 'post', '/api/auth/reset-password', {
     token: sent[1].token,
@@ -854,4 +917,103 @@ test('recovery is generic, configurable, expiring and single use', async (t) => 
     token: sent[1].token,
     password: 'another replacement password',
   }).expect(400);
+});
+
+test('recovery replies before the account is looked up, whether or not it exists', async (t) => {
+  const { app, database, sent, settle } = await fixture(t, { recoveryConfigured: true });
+  const agent = supertest.agent(app);
+  await signup(agent, 'owner@example.test').expect(201);
+
+  // The account is looked up in a transaction. Holding it open once it has
+  // begun means a reply that waits for the lookup, the token or the email,
+  // even indirectly through the reply's own session write, never arrives.
+  const originalTransaction = database.transaction.bind(database);
+  const replies = [];
+  for (const email of ['owner@example.test', 'unknown@example.test']) {
+    const token = await csrf(agent);
+    const release = deferred();
+    database.transaction = (work) =>
+      originalTransaction(async (transaction) => {
+        await release.promise;
+        return work(transaction);
+      });
+    try {
+      const reply = agent.post('/api/auth/request-reset').set('x-csrf-token', token).send({ email }).expect(200);
+      replies.push(await within(5000, reply, `The reply for ${email} waited for the account lookup`));
+    } finally {
+      release.resolve();
+      database.transaction = originalTransaction;
+    }
+    await settle();
+  }
+  assert.deepEqual(replies[0].body, replies[1].body);
+  assert.deepEqual(sent.map(({ email }) => email), ['owner@example.test']);
+});
+
+test('a reset link is never issued to an account that replaced the requested one', async (t) => {
+  const { app, database, sent, settle } = await fixture(t, { recoveryConfigured: true });
+  const agent = supertest.agent(app);
+  await signup(agent, 'owner@example.test').expect(201);
+  const { id } = await database.get('SELECT id FROM users WHERE email = ?', ['owner@example.test']);
+
+  // Just before the token is stored, the account is deleted and SQLite gives its id to a new one.
+  const originalTransaction = database.transaction.bind(database);
+  database.transaction = async (work) => {
+    database.transaction = originalTransaction;
+    await database.run('DELETE FROM users WHERE id = ?', [id]);
+    await database.run('INSERT INTO users (email, password_hash) VALUES (?, ?)', ['newcomer@example.test', 'unused']);
+    return originalTransaction(work);
+  };
+  await mutate(agent, 'post', '/api/auth/request-reset', { email: 'owner@example.test' }).expect(200);
+  await settle();
+  assert.equal((await database.get('SELECT id FROM users WHERE email = ?', ['newcomer@example.test'])).id, id);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await database.all('SELECT id FROM password_reset_tokens'), []);
+});
+
+test('a mail server that never answers cannot hold a send open', async (t) => {
+  const connections = new Set();
+  const silent = net.createServer((socket) => connections.add(socket));
+  await new Promise((resolve) => silent.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const socket of connections) socket.destroy();
+    silent.close();
+  });
+  const config = loadConfig({
+    NODE_ENV: 'test',
+    SESSION_SECRET: 'test-session-secret-that-is-long-enough',
+    SMTP_HOST: '127.0.0.1',
+    SMTP_PORT: String(silent.address().port),
+    SMTP_USER: 'legacy',
+    SMTP_PASSWORD: 'not-a-real-password',
+    SMTP_FROM: 'Legacy <legacy@example.test>',
+  });
+  // Without a limit of its own, Nodemailer would wait 30 seconds for a greeting.
+  const mailer = createMailer(config, { sendTimeoutMs: 100 });
+  await assert.rejects(mailer.sendPasswordReset('owner@example.test', 'a-token'), { code: 'EABORT' });
+});
+
+test('emails go to the owner with the right link, and decision emails need SMTP', async () => {
+  const config = loadConfig({
+    NODE_ENV: 'test',
+    APP_BASE_URL: 'https://legacy.example',
+    SESSION_SECRET: 'test-session-secret-that-is-long-enough',
+    DEV_RECOVERY_LOG: 'true',
+  });
+  const notice = { decision: 'approved', name: 'River Song', slug: 'river-song' };
+  const logOnly = createMailer(config, { logger: { info() {} } });
+  assert.equal(await logOnly.sendProfileDecision('owner@example.test', notice), null);
+
+  const mailer = createMailer({ ...config, smtp: { jsonTransport: true, from: 'Legacy <legacy@example.test>' } });
+  const read = async (sending) => JSON.parse((await sending).message);
+  const reset = await read(mailer.sendPasswordReset('owner@example.test', 'a-token'));
+  const approved = await read(mailer.sendProfileDecision('owner@example.test', notice));
+  const rejected = await read(mailer.sendProfileDecision('owner@example.test', { ...notice, decision: 'rejected' }));
+  for (const message of [reset, approved, rejected]) {
+    assert.deepEqual(message.to, [{ address: 'owner@example.test', name: '' }]);
+    assert.equal(message.from.address, 'legacy@example.test');
+  }
+  assert.match(reset.text, /https:\/\/legacy\.example\/reset\.html\?token=a-token\n/);
+  assert.match(approved.text, /"River Song".*\n\nhttps:\/\/legacy\.example\/profile\.html\?slug=river-song\n/);
+  assert.match(rejected.text, /"River Song".*\n\nhttps:\/\/legacy\.example\/dashboard\.html$/);
 });
