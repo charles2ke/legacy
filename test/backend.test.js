@@ -555,7 +555,8 @@ test('owners can download everything stored about them without moderator identit
   await supertest(app).get('/api/me/export').expect(401);
   const response = await owner.get('/api/me/export').expect(200);
   assert.match(response.headers['content-type'], /^application\/json/);
-  assert.match(response.headers['content-disposition'], /^attachment; filename="legacy-export-\d{4}-\d{2}-\d{2}\.json"$/);
+  // Express 5.3 leaves a file name that is a valid HTTP token unquoted (RFC 6266).
+  assert.match(response.headers['content-disposition'], /^attachment; filename=legacy-export-\d{4}-\d{2}-\d{2}\.json$/);
   assert.equal(response.headers['cache-control'], 'no-store');
   const exported = response.body;
   assert.equal(exported.format, 'legacy-export/1');
