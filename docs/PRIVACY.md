@@ -22,6 +22,15 @@ Operators with database or backup access can access private data and must limit
 that access. Do not submit sensitive evidence of consent, identity, death,
 relationship or authority through public issues.
 
+## Email
+
+When SMTP is configured, the application sends two kinds of email, each to an
+account's own address: a password reset link when one is requested for that
+address, and a notice when a moderator approves the account's profile or asks
+for changes. A notice contains the profile's name and a link, never the
+moderator's feedback or identity. The SMTP provider receives these messages
+and addresses.
+
 ## Your copy of your data
 
 Signed-in owners can download a JSON file from the Account page

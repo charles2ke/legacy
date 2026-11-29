@@ -117,6 +117,24 @@ async function ownedProfile(database, profileId, userId) {
 export async function createApp({ config, database, mailer, logger = console, authLimit = 10, apiLimit = 300 }) {
   const app = express();
   const requireUser = authenticate(database, config.sessionSecret);
+
+  // Work that must neither delay nor fail a reply, such as sending email. It
+  // starts once the reply is complete, because the reply's own session write
+  // would otherwise wait for any transaction the work begins. Failures are
+  // logged. drainBackgroundWork() waits until all of it is done, so shutdown
+  // and tests can let it finish before the database closes.
+  const backgroundWork = new Set();
+  function afterReply(res, failureMessage, work) {
+    const task = new Promise((resolve) => (res.closed ? resolve() : res.once('close', resolve)))
+      .then(work)
+      .catch((error) => logger.error(failureMessage, error))
+      .finally(() => backgroundWork.delete(task));
+    backgroundWork.add(task);
+  }
+  app.locals.drainBackgroundWork = async () => {
+    while (backgroundWork.size) await Promise.all(backgroundWork);
+  };
+
   if (config.trustProxy) app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(
@@ -228,37 +246,38 @@ export async function createApp({ config, database, mailer, logger = console, au
     }
   });
 
-  app.post('/api/auth/request-reset', authLimiter, async (req, res, next) => {
-    try {
-      const user = await database.get('SELECT id, email FROM users WHERE email = ?', [
-        normalizeEmail(req.body.email),
-      ]);
-      if (user && mailer.configured) {
-        const token = randomBytes(32).toString('base64url');
-        const tokenHash = createHash('sha256').update(token).digest('hex');
-        const expiresAt = new Date(Date.now() + RESET_LIFETIME_MS).toISOString();
-        await database.transaction(async (transaction) => {
-          await transaction.run(
-            'UPDATE password_reset_tokens SET used_at = CURRENT_TIMESTAMP WHERE user_id = ? AND used_at IS NULL',
-            [user.id],
-          );
-          await transaction.run(
-            'INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) VALUES (?, ?, ?)',
-            [user.id, tokenHash, expiresAt],
-          );
-        });
-        try {
-          await mailer.sendPasswordReset(user.email, token);
-        } catch (error) {
-          logger.error('Password recovery delivery failed', error);
-        }
-      }
-      res.json({
-        message: 'If that account exists and recovery is configured, a reset link will be sent.',
-        recoveryConfigured: mailer.configured,
-      });
-    } catch (error) {
-      next(error);
+  // The account is looked up in the same transaction that stores its token,
+  // because SQLite can give a deleted account's id to the next new account.
+  async function sendResetLink(email) {
+    const token = randomBytes(32).toString('base64url');
+    const tokenHash = createHash('sha256').update(token).digest('hex');
+    const expiresAt = new Date(Date.now() + RESET_LIFETIME_MS).toISOString();
+    const user = await database.transaction(async (transaction) => {
+      const account = await transaction.get('SELECT id, email FROM users WHERE email = ?', [email]);
+      if (!account) return null;
+      await transaction.run(
+        'UPDATE password_reset_tokens SET used_at = CURRENT_TIMESTAMP WHERE user_id = ? AND used_at IS NULL',
+        [account.id],
+      );
+      await transaction.run(
+        'INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) VALUES (?, ?, ?)',
+        [account.id, tokenHash, expiresAt],
+      );
+      return account;
+    });
+    if (user) await mailer.sendPasswordReset(user.email, token);
+  }
+
+  // The account is looked up only after the reply, so whether or not it
+  // exists, the reply never waits for the lookup, the token or the mail server.
+  app.post('/api/auth/request-reset', authLimiter, (req, res) => {
+    const email = normalizeEmail(req.body.email);
+    res.json({
+      message: 'If that account exists and recovery is configured, a reset link will be sent.',
+      recoveryConfigured: mailer.configured,
+    });
+    if (mailer.configured && email) {
+      afterReply(res, 'Password recovery delivery failed', () => sendResetLink(email));
     }
   });
 
@@ -711,18 +730,19 @@ export async function createApp({ config, database, mailer, logger = console, au
       // the moderator reviewed, so an edit made meanwhile is never published
       // unreviewed. The content hash is checked too because ids are not
       // unique over time: a deleted and recreated profile can get the same ones.
-      const conflict = await database.transaction(async (transaction) => {
+      const outcome = await database.transaction(async (transaction) => {
         const profile = await transaction.get(
-          `SELECT p.id, p.status, p.draft_revision_id, p.consented_at, r.content_json
+          `SELECT p.id, p.status, p.draft_revision_id, p.consented_at, r.content_json, u.email AS owner_email
              FROM profiles p LEFT JOIN profile_revisions r ON r.id = p.draft_revision_id
+             LEFT JOIN users u ON u.id = p.owner_user_id
             WHERE p.id = ?`,
           [req.params.id],
         );
         if (!profile || profile.status !== 'pending' || !profile.consented_at) {
-          return 'Profile is not awaiting review';
+          return { conflict: 'Profile is not awaiting review' };
         }
         if (profile.draft_revision_id !== revisionId || contentHash(profile.content_json) !== reviewedHash) {
-          return 'This profile was changed after you loaded it; reload to review the latest revision';
+          return { conflict: 'This profile was changed after you loaded it; reload to review the latest revision' };
         }
         await transaction.run(
           `INSERT INTO moderation_decisions
@@ -743,10 +763,19 @@ export async function createApp({ config, database, mailer, logger = console, au
           );
         }
         await audit(transaction, req.session.userId, profile.id, `profile.${req.body.decision}`, { revisionId });
-        return null;
+        return { ownerEmail: profile.owner_email, reviewedJson: profile.content_json };
       });
-      if (conflict) return jsonError(res, 409, conflict);
+      if (outcome.conflict) return jsonError(res, 409, outcome.conflict);
       res.json({ id: Number(req.params.id), status: req.body.decision });
+      // The owner is emailed only after the decision is saved, and a failed
+      // email is logged without changing the decision.
+      if (outcome.ownerEmail) {
+        const { decision } = req.body;
+        afterReply(res, 'Moderation decision email failed', () => {
+          const { name, slug } = JSON.parse(outcome.reviewedJson);
+          return mailer.sendProfileDecision(outcome.ownerEmail, { decision, name, slug });
+        });
+      }
     } catch (error) {
       next(error);
     }

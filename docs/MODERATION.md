@@ -51,6 +51,13 @@ The exact submitted JSON is available under **Submitted data (JSON)**.
 Every decision records the moderator, revision, decision, timestamp and
 optional feedback.
 
+When SMTP is configured, the owner is emailed once the decision is saved. An
+approval links to the public profile. A request for changes links to their
+dashboard, where they read the feedback after signing in. The email names the
+profile but never includes the feedback or which moderator decided. A failed
+email is logged and does not change the decision. Without SMTP, owners see
+decisions only on their dashboard.
+
 ## Audit log
 
 The audit log is moderator-only. It is the **Audit log** page (`audit.html`),
